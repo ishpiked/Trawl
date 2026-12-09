@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: trawlweb
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -B -m uvicorn app:app --host 0.0.0.0 --port $PORT --timeout-keep-alive 5 --no-access-log
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHONDONTWRITEBYTECODE
+        value: "1"
+      - key: PYTHONUNBUFFERED
+        value: "1"
