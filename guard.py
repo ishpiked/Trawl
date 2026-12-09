@@ -6,6 +6,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpcore
 
+from cache import TTLCache
 from config import DNS_TIMEOUT
 
 _NAT64_NETWORKS = (
@@ -41,9 +42,6 @@ _BLOCKED_NETWORKS = (
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 _DNS_CACHE_TTL = 60.0
 _DNS_CACHE_MAX = 256
-_dns_cache: dict[tuple[str, int], tuple[float, tuple[str, ...]]] = {}
-_dns_inflight: dict[tuple[str, int], asyncio.Task[tuple[str, ...]]] = {}
-_dns_lock = asyncio.Lock()
 
 
 class URLPolicyError(ValueError):
@@ -145,54 +143,6 @@ async def resolve_public_addresses(host: str, port: int, timeout: float | None) 
             raise URLPolicyError("URL must resolve to a public internet address.")
         return (str(literal),)
 
-    key = (host, port)
-    now = time.monotonic()
-    async with _dns_lock:
-        cached = _dns_cache.get(key)
-        if cached is not None:
-            expires_at, addresses = cached
-            if expires_at > now:
-                _dns_cache[key] = (expires_at, addresses)
-                return addresses
-            _dns_cache.pop(key, None)
-        task = _dns_inflight.get(key)
-        if task is None:
-            task = asyncio.create_task(_resolve_and_validate(host, port, timeout))
-            _dns_inflight[key] = task
-
-            def _done(done: asyncio.Task[tuple[str, ...]], cache_key: tuple[str, int] = key) -> None:
-                asyncio.create_task(_cleanup_dns(cache_key, done))
-
-            task.add_done_callback(_done)
-
-    try:
-        return await asyncio.shield(task)
-    except URLPolicyError:
-        raise
-    except httpcore.ConnectTimeout:
-        raise
-    except httpcore.ConnectError:
-        raise
-
-
-async def _cleanup_dns(key: tuple[str, int], task: asyncio.Task[tuple[str, ...]]) -> None:
-    async with _dns_lock:
-        if _dns_inflight.get(key) is not task:
-            return
-        _dns_inflight.pop(key, None)
-        if task.cancelled() or task.exception() is not None:
-            return
-        addresses = task.result()
-        _dns_cache[key] = (time.monotonic() + _DNS_CACHE_TTL, addresses)
-        while len(_dns_cache) > _DNS_CACHE_MAX:
-            oldest = next(iter(_dns_cache))
-            _dns_cache.pop(oldest, None)
-            if oldest == key:
-                # just inserted key was evicted only in pathological case; stop
-                break
-
-
-async def _resolve_and_validate(host: str, port: int, timeout: float | None) -> tuple[str, ...]:
     resolve_timeout = DNS_TIMEOUT if timeout is None else min(DNS_TIMEOUT, timeout)
     loop = asyncio.get_running_loop()
     try:
@@ -223,6 +173,7 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
 
     def __init__(self) -> None:
         self._backend = httpcore.AnyIOBackend()
+        self._dns_cache = TTLCache[tuple[str, ...]](ttl=_DNS_CACHE_TTL, max_items=_DNS_CACHE_MAX)
 
     async def connect_tcp(
         self,
@@ -232,8 +183,10 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
         local_address: str | None = None,
         socket_options: object = None,
     ) -> httpcore.AsyncNetworkStream:
-        addresses = await resolve_public_addresses(host, port, timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
+        addresses, _ = await self._dns_cache.get_or_create(
+            (host, port), lambda: resolve_public_addresses(host, port, timeout)
+        )
         last_error: Exception | None = None
         for address in addresses:
             remaining = None if deadline is None else deadline - time.monotonic()
@@ -260,3 +213,6 @@ class PublicNetworkBackend(httpcore.AsyncNetworkBackend):
 
     async def sleep(self, seconds: float) -> None:
         await self._backend.sleep(seconds)
+
+    async def aclose(self) -> None:
+        await self._dns_cache.wait_pending()

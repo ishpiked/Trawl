@@ -52,7 +52,7 @@ def make_client() -> httpx.AsyncClient:
 
 
 def _looks_like_html(text: str) -> bool:
-    head = text.lstrip().lower()[:200]
+    head = text.lstrip()[:200].lower()
     return head.startswith(("<!doctype html", "<html", "<head", "<body", "<?xml"))
 
 
@@ -63,9 +63,9 @@ async def _read_limited(response: httpx.Response) -> bytes:
 
     body = bytearray()
     async for chunk in response.aiter_raw():
-        body.extend(chunk)
-        if len(body) > MAX_HTML_BYTES:
+        if len(body) + len(chunk) > MAX_HTML_BYTES:
             raise FetchError("Upstream response is too large.", status=413, code="response_too_large")
+        body.extend(chunk)
     return bytes(body)
 
 
@@ -132,32 +132,33 @@ async def fetch_page(
         raise FetchError(str(exc), status=400, code="invalid_url") from exc
 
     async def run() -> dict[str, Any]:
-        fetch_started = time.perf_counter()
-        try:
-            async with fetch_gate:
-                html, final_url, status_code = await _download(safe_url, client)
-        except FetchError:
-            raise
-        except URLPolicyError as exc:
-            raise FetchError(str(exc), status=422, code="unsafe_destination") from exc
-        except httpx.TimeoutException as exc:
-            raise FetchError("Upstream request timed out.", status=504, code="upstream_timeout") from exc
-        except httpx.RequestError as exc:
-            raise FetchError("Upstream request failed.", status=502, code="upstream_unavailable") from exc
+        async with fetch_gate:
+            fetch_started = time.perf_counter()
+            try:
+                html, final_url, status_code = await asyncio.wait_for(
+                    _download(safe_url, client), timeout=REQUEST_TIMEOUT
+                )
+            except URLPolicyError as exc:
+                raise FetchError(str(exc), status=422, code="unsafe_destination") from exc
+            except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+                raise FetchError("Upstream request timed out.", status=504, code="upstream_timeout") from exc
+            except httpx.RequestError as exc:
+                raise FetchError("Upstream request failed.", status=502, code="upstream_unavailable") from exc
+            fetch_ms = round((time.perf_counter() - fetch_started) * 1000, 2)
 
-        fetch_ms = round((time.perf_counter() - fetch_started) * 1000, 2)
-        parse_started = time.perf_counter()
-        try:
-            async with parse_gate:
+        async with parse_gate:
+            parse_started = time.perf_counter()
+            try:
                 data = await asyncio.to_thread(parse, html, final_url)
-        except Exception as exc:  # noqa: BLE001 - preserve a stable API boundary
-            raise FetchError("Content extraction failed.", status=502, code="extraction_failed") from exc
+            except Exception as exc:
+                raise FetchError("Content extraction failed.", status=502, code="extraction_failed") from exc
+            parse_ms = round((time.perf_counter() - parse_started) * 1000, 2)
 
         data["status_code"] = status_code
         data["final_url"] = final_url
         data["url"] = safe_url
         data["fetch_ms"] = fetch_ms
-        data["parse_ms"] = round((time.perf_counter() - parse_started) * 1000, 2)
+        data["parse_ms"] = parse_ms
         data["cached"] = False
         return data
 

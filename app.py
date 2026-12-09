@@ -3,6 +3,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
 
+from ddgs.exceptions import TimeoutException as DDGSTimeout
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
@@ -36,7 +37,7 @@ from fetch import FetchError, fetch_page, make_client
 from guard import URLPolicyError, normalize_url
 from limit import BusyError, ConcurrencyGate, SlidingWindowLimiter
 from middleware import RequestGuardMiddleware
-from search import search as ddg_search
+from search import SearchResult, search as ddg_search
 
 
 @asynccontextmanager
@@ -45,7 +46,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     application.state.fetch_gate = ConcurrencyGate(MAX_INFLIGHT_FETCHES, QUEUE_TIMEOUT)
     application.state.parse_gate = ConcurrencyGate(MAX_INFLIGHT_PARSERS, QUEUE_TIMEOUT)
     application.state.search_gate = ConcurrencyGate(MAX_INFLIGHT_SEARCHES, QUEUE_TIMEOUT)
-    application.state.search_cache = TTLCache[list[dict[str, Any]]](
+    application.state.search_cache = TTLCache[SearchResult](
         ttl=SEARCH_CACHE_TTL,
         max_items=SEARCH_CACHE_ITEMS,
     )
@@ -61,7 +62,12 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await application.state.client.aclose()
+        try:
+            await asyncio.gather(
+                application.state.search_cache.wait_pending(), application.state.page_cache.wait_pending()
+            )
+        finally:
+            await application.state.client.aclose()
 
 
 app = FastAPI(title=APP_NAME, description=APP_DESCRIPTION, version=APP_VERSION, lifespan=lifespan)
@@ -168,13 +174,15 @@ async def health() -> dict[str, str]:
     return {"status": "ok", "version": APP_VERSION}
 
 
-async def _search_sources(request: Request, query: str, limit: int) -> tuple[list[dict[str, Any]], bool]:
-    return await ddg_search(
-        query,
-        limit,
-        request.app.state.search_gate,
-        request.app.state.search_cache,
-    )
+async def _search_sources(request: Request, query: str, limit: int) -> tuple[list[dict[str, Any]], bool, float]:
+    try:
+        return await ddg_search(query, limit, request.app.state.search_gate, request.app.state.search_cache)
+    except BusyError:
+        raise
+    except (asyncio.TimeoutError, DDGSTimeout) as exc:
+        raise HTTPException(status_code=504, detail="Search provider timed out.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Search provider is unavailable.") from exc
 
 
 @app.get("/source", tags=["search"])
@@ -185,20 +193,14 @@ async def source(
 ) -> dict[str, Any]:
     query = _clean_query(q)
     started = time.perf_counter()
-    search_started = time.perf_counter()
-    try:
-        results, cached = await _search_sources(request, query, limit)
-    except BusyError:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Search provider is unavailable.") from exc
-    search_ms = round((time.perf_counter() - search_started) * 1000, 2)
+    results, cached, provider_ms = await _search_sources(request, query, limit)
+    search_ms = round((time.perf_counter() - started) * 1000, 2)
     return {
         "query": query,
         "count": len(results),
         "search_cached": cached,
+        "provider_ms": provider_ms,
         "search_ms": search_ms,
-        "took_ms": round((time.perf_counter() - started) * 1000, 2),
         "results": [
             {
                 "rank": index + 1,
@@ -208,6 +210,7 @@ async def source(
             }
             for index, item in enumerate(results)
         ],
+        "took_ms": round((time.perf_counter() - started) * 1000, 2),
     }
 
 
@@ -287,20 +290,15 @@ async def search(
     query = _clean_query(q)
     started = time.perf_counter()
 
-    search_started = time.perf_counter()
-    try:
-        sources, cached = await _search_sources(request, query, limit)
-    except BusyError:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Search provider is unavailable.") from exc
-    search_ms = round((time.perf_counter() - search_started) * 1000, 2)
+    sources, cached, provider_ms = await _search_sources(request, query, limit)
+    search_ms = round((time.perf_counter() - started) * 1000, 2)
 
     if not sources:
         return {
             "query": query,
             "count": 0,
             "search_cached": cached,
+            "provider_ms": provider_ms,
             "search_ms": search_ms,
             "fetch_extract_ms": 0.0,
             "fetch_phase_ms": 0.0,
@@ -379,6 +377,7 @@ async def search(
         "count": len(results),
         "search_cached": cached,
         "search_ms": search_ms,
+        "provider_ms": provider_ms,
         "fetch_extract_ms": fetch_phase_ms,
         "fetch_phase_ms": fetch_phase_ms,
         "upstream_fetch_ms": round(upstream_fetch_ms, 2),

@@ -1,7 +1,7 @@
 import re
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from config import (
     CHUNK_MAX_CHARS,
@@ -21,7 +21,11 @@ _NOISE_RE = re.compile(
 )
 _WS_RE = re.compile(r"[ \t]+")
 _NL_RE = re.compile(r"\n{3,}")
-_BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "td", "th")
+_BLOCK_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "pre", "td", "th"})
+_NOISE_TAGS = frozenset({
+    "script", "style", "noscript", "svg", "canvas", "iframe", "form", "input",
+    "button", "select", "textarea", "template", "nav", "footer", "aside", "header",
+})
 
 
 def _clean(text: str) -> str:
@@ -102,34 +106,26 @@ def _has_block_parent(element: Any, root: Any) -> bool:
     return False
 
 
+def _content_root(soup: BeautifulSoup) -> Tag:
+    return soup.find("main") or soup.find("article") or soup.find(attrs={"role": "main"}) or soup.body or soup
+
+
 def parse(html: str, url: str) -> dict[str, Any]:
     soup = BeautifulSoup(html, "html.parser")
-
-    for tag in soup(
-        [
-            "script",
-            "style",
-            "noscript",
-            "svg",
-            "canvas",
-            "iframe",
-            "form",
-            "input",
-            "button",
-            "select",
-            "textarea",
-            "template",
-        ]
-    ):
-        tag.decompose()
-
-    for tag in soup.find_all(["nav", "footer", "aside", "header"]):
-        tag.decompose()
+    root = _content_root(soup)
+    protected: set[int] = set()
+    if root.name == "main" or root.get("role") == "main":
+        # A page-wide navigation wrapper can also contain the primary content.
+        protected = {id(parent) for parent in root.parents}
+        protected.add(id(root))
 
     for tag in soup.find_all(True):
-        if tag.name in {"main", "article", "body", "html", "[document]"}:
+        if tag.name in _NOISE_TAGS:
+            tag.decompose()
             continue
-        attrs_map = getattr(tag, "attrs", None) or {}
+        if not tag.attrs or tag.name in {"main", "article", "body", "html", "[document]"} or id(tag) in protected:
+            continue
+        attrs_map = tag.attrs
         classes = attrs_map.get("class") or []
         if isinstance(classes, str):
             classes = [classes]
@@ -145,8 +141,9 @@ def parse(html: str, url: str) -> dict[str, Any]:
             tag.decompose()
 
     title = ""
-    if soup.title and soup.title.string:
-        title = _metadata_value(soup.title.string, MAX_TITLE_CHARS)
+    title_tag = soup.title
+    if title_tag and title_tag.string:
+        title = _metadata_value(title_tag.string, MAX_TITLE_CHARS)
     if not title:
         og = soup.find("meta", attrs={"property": "og:title"})
         if og and og.get("content"):
@@ -163,19 +160,16 @@ def parse(html: str, url: str) -> dict[str, Any]:
     if meta and meta.get("content"):
         description = _metadata_value(meta["content"], MAX_DESCRIPTION_CHARS)
 
-    root = (
-        soup.find("main")
-        or soup.find("article")
-        or soup.find(attrs={"role": "main"})
-        or soup.find("body")
-        or soup
-    )
+    if root is not soup and root.parent is None:
+        root = _content_root(soup)
 
     blocks: list[str] = []
     collected_chars = 0
-    for el in root.find_all(_BLOCK_TAGS, recursive=True):
+    for el in root.descendants:
         if len(blocks) >= MAX_BLOCKS:
             break
+        if not isinstance(el, Tag) or el.name not in _BLOCK_TAGS:
+            continue
         if _has_block_parent(el, root):
             continue
         text = el.get_text(" ", strip=True)
@@ -208,7 +202,16 @@ def parse(html: str, url: str) -> dict[str, Any]:
             deduped.append(block)
 
     content = _clean("\n\n".join(deduped))[:MAX_CONTENT_CHARS]
-    chunks = _chunk(content)
+    chunks: list[str] = []
+    remaining = MAX_CONTENT_CHARS
+    for piece in _chunk(content):
+        chunk = piece[:remaining].rstrip()
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk) + 2  # Reserve the next paragraph separator.
+        if remaining <= 0:
+            break
     content = "\n\n".join(chunks)
     return {
         "url": url,

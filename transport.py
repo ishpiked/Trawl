@@ -26,6 +26,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
     """HTTPX transport with a public-address-only, DNS-pinned network backend."""
 
     def __init__(self, limits: httpx.Limits) -> None:
+        self._backend = PublicNetworkBackend()
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=httpcore.default_ssl_context(),
             max_connections=limits.max_connections,
@@ -34,7 +35,7 @@ class PinnedTransport(httpx.AsyncBaseTransport):
             http1=True,
             http2=False,
             retries=0,
-            network_backend=PublicNetworkBackend(),
+            network_backend=self._backend,
         )
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -63,7 +64,10 @@ class PinnedTransport(httpx.AsyncBaseTransport):
         )
 
     async def aclose(self) -> None:
-        await self._pool.aclose()
+        try:
+            await self._pool.aclose()
+        finally:
+            await self._backend.aclose()
 
 
 def _raise_mapped(exc: Exception) -> None:

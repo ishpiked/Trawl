@@ -13,7 +13,7 @@ The service is deliberately a public-web scraper, not a general network client. 
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+ (required by the FastAPI dependency range)
 
 Install the pinned compatible dependency ranges:
 
@@ -76,7 +76,9 @@ Returns DDGS results without fetching pages.
 - `q`: required, 1-500 characters after validation
 - `limit`: optional, 1-10; defaults to 10
 
-Identical query/limit pairs are cached in-process for 30 seconds and concurrent duplicate searches are coalesced. The response includes `search_cached` so callers can distinguish a provider call from a cache hit.
+Identical query/limit pairs are cached in-process for 30 seconds and concurrent duplicate searches share one lookup. If DDGS returns only unusable links, Trawl requests a wider candidate pool once within the search budget. Repeated unusable results produce a structured 502. An empty provider result remains a successful empty search.
+
+`search_ms` measures how long the request waited for the lookup, including queueing and filtering. `provider_ms` measures time spent calling DDGS. Requests sharing a lookup report the same provider duration. A completed cache hit sets `search_cached` to true and `provider_ms` to zero.
 
 ### `GET /get?q={url}`
 
@@ -84,7 +86,9 @@ Fetches one public HTML URL. It returns title, description, readable `content`, 
 
 - `q`: required HTTP/HTTPS public URL; only default ports 80/443 are supported
 
-`fetch_ms` measures upstream request/response time and `parse_ms` measures local extraction separately. `cached` indicates an in-process page-cache hit (when cached, `fetch_ms`/`parse_ms` are 0 and `took_ms` reflects endpoint overhead). Response bodies are streamed with `Accept-Encoding: identity` and rejected once they exceed 1.5 MB; encoded upstream bodies are rejected rather than decompressed without a bound. Returned readable content is capped at 40 chunks x 1,200 characters.
+`fetch_ms` measures the download and `parse_ms` measures local extraction, including dispatch to the parser thread. Both exclude time waiting for admission to their respective concurrency gates. A page-cache hit sets `cached` to true and both durations to zero.
+
+Each download has a 10-second total deadline across redirects and body reads. Trawl streams at most 1.5 MB with `Accept-Encoding: identity` and rejects encoded bodies. Navigation cleanup preserves nested primary content. The response contains up to 40 chunks of 1,200 characters each. The 48,000-character content limit includes the separators between chunks.
 
 ### `GET /search?q={query}&limit=10`
 
@@ -92,7 +96,7 @@ Searches, then fetches and extracts result pages with a per-request concurrency 
 
 Timing fields:
 
-- `search_ms`: DDGS/cache lookup wall time.
+- `search_ms`: DDGS/cache lookup wall time. `provider_ms` reports the DDGS portion as on `/source`.
 - `fetch_phase_ms` (and backward-compatible `fetch_extract_ms`): wall time for the concurrent fetch/extract phase.
 - `upstream_fetch_ms`: sum of successful upstream fetch times.
 - `extraction_ms`: sum of successful local parser times.
@@ -112,7 +116,7 @@ All application errors use this structure; validation errors additionally includ
 }
 ```
 
-Expensive endpoints are limited to 30 requests per minute per direct client address, and service-wide capacity is bounded. Saturation returns `503` with `Retry-After`; rate limiting returns `429` with `Retry-After`. These limits are process-local, so apply network-level rate limiting when running multiple workers.
+Expensive endpoints are limited to 30 requests per minute per direct client address. Saturation returns `503` with `Retry-After`. Rate limiting returns `429` with `Retry-After`. A provider timeout or a timed-out `/get` download returns `504`. On `/search`, individual page failures use the snippet fallback. A search that outlives its caller keeps its worker slot until DDGS finishes. These limits are process-local, so apply network-level rate limiting when running multiple workers.
 
 ## Architecture
 
@@ -130,11 +134,13 @@ Expensive endpoints are limited to 30 requests per minute per direct client addr
 
 ## Verification
 
-Run the test suite without creating pytest cache or Python bytecode:
+Install pytest in the development environment and run the suite with bytecode and test caches disabled.
 
 ```powershell
 $env:PYTHONDONTWRITEBYTECODE='1'
+$env:PYTEST_DISABLE_PLUGIN_AUTOLOAD='1'
+python -B -m pip install --no-compile pytest
 python -B -m pytest -p no:cacheprovider -q
 ```
 
-The tests cover URL/SSRF policy, redirect validation, response-size enforcement, output bounds, cache coalescing, structured errors, and split timing fields.
+The suite uses pytest alone. Disabling external pytest plugins also prevents locally installed browser-test plugins from creating log directories. Tests cover URL policy, redirects, size limits, timeouts, parser saturation, cache coalescing across endpoints, extraction quality, and timing fields.
