@@ -6,6 +6,6 @@ compatibility_date = "2026-03-01"
 crons = ["*/10 * * * *"]
 
 [vars]
-# Set this to your deployed Trawl URL (e.g. https://trawl.onrender.com/health)
-PING_URL = "https://YOUR-RENDER-SERVICE.onrender.com/health"
+# Trawl health endpoint to ping every 10 minutes (keeps Render free instance warm)
+PING_URL = "https://trawlweb.onrender.com/health"
 PING_TIMEOUT_MS = "10000"
